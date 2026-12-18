@@ -60,45 +60,44 @@
     return {items,skipped};
   }
   function createApi(opts) {
-    const state={count:0,log:[],blockedUntil:0,blockReason:''};
-    const now=opts.now || Date.now;
-    const fetcher=opts.fetcher || global.fetch.bind(global);
-    function log(method,path,status){
-      const category=path.split('?')[0].replace(/[A-Za-z0-9]{22}/g,':id');
-      state.log.unshift({method,category,status,at:now()});state.log.splice(20);state.count++;
-      opts.changed?.(state);
-    }
-    function blocked(){const seconds=Math.ceil((state.blockedUntil-now())/1000);return seconds>0?Error('Spotify 429: '+state.blockReason+'. Probeer over '+seconds+' seconden opnieuw.'):null;}
-    async function request(path,options={}){
-      path=apiPath(path);
-      const method=(options.method || 'GET').toUpperCase();
-      if(blocked())throw blocked();
-      await opts.token();
-      let res;
+    const state={count:0,log:[],blockedUntil:0,blockReason:'',saved:0,joined:0,pending:0};
+    const now=opts.now || Date.now, pause=opts.sleep || (ms=>new Promise(r=>setTimeout(r,ms))),gap=Math.max(0,opts.minGapMs||0);
+    const fetcher=opts.fetcher || global.fetch.bind(global),cache=new Map(),inflight=new Map();let tail=Promise.resolve(),lastStart=-Infinity;
+    function changed(){opts.changed?.(state);}
+    function log(method,path,status){const category=path.split('?')[0].replace(/[A-Za-z0-9]{22}/g,':id');state.log.unshift({method,category,status,at:now()});state.log.splice(20);state.count++;changed();}
+    function syncPause(){try{const p=JSON.parse(opts.storage?.getItem('gass_api_pause_v2')||'null');if(p&&Number.isFinite(p.until)&&p.until>state.blockedUntil){state.blockedUntil=p.until;state.blockReason=p.reason||'Tijdelijk beperkt';}}catch{}}
+    function blocked(){syncPause();const seconds=Math.ceil((state.blockedUntil-now())/1000);return seconds>0?Error('Spotify 429: '+state.blockReason+'. Probeer over '+(seconds>=60?Math.ceil(seconds/60)+' minuten':seconds+' seconden')+' opnieuw.'):null;}
+    function cooldown(res,info){const quota=info.error?.reason==='QUOTA_EXCEEDED';const header=res.headers.get('Retry-After');let seconds=header===null?NaN:Number(header);if(!Number.isFinite(seconds)&&header){const date=Date.parse(header);if(Number.isFinite(date))seconds=Math.max(0,(date-now())/1000);}state.blockedUntil=Math.max(state.blockedUntil,now()+1000*(Number.isFinite(seconds)&&seconds>=0?Math.max(seconds,1):quota?3600:30));state.blockReason=quota?'API-quotum bereikt':'Te veel aanvragen';try{opts.storage?.setItem('gass_api_pause_v2',JSON.stringify({until:state.blockedUntil,reason:state.blockReason}));}catch{}changed();}
+    function ttl(path){if(!opts.cacheEnabled)return 0;const p=path.split('?')[0];if(p==='/me')return 300000;if(p==='/me/player/queue')return 15000;if(p==='/me/playlists')return 90000;if(p==='/search')return 120000;if(/^\/playlists\/[A-Za-z0-9]{22}(?:\/items)?$/.test(p))return 90000;return 0;}
+    function keyFor(path){const u=new URL('https://api.spotify.com/v1'+path);u.searchParams.sort();return u.pathname+u.search;}
+    function clearCache(){cache.clear();}
+    function abort(signal){if(signal?.aborted)throw new DOMException('Afgebroken','AbortError');}
+    function enqueue(job){state.pending++;changed();const task=tail.then(job);tail=task.catch(()=>{});return task.finally(()=>{state.pending--;changed();});}
+    async function perform(path,options,method){
+      const limit=blocked();if(limit)throw limit;abort(options.signal);await opts.token();let res;
       for(let attempt=0;attempt<2;attempt++){
-        if(blocked()) throw blocked();
-        if(options.signal?.aborted) throw new DOMException('Afgebroken','AbortError');
+        const wait=Math.max(0,lastStart+gap-now());if(wait)await pause(wait);abort(options.signal);const limit=blocked();if(limit)throw limit;lastStart=now();
         try{res=await fetcher('https://api.spotify.com/v1'+path,{...options,headers:{Authorization:'Bearer '+opts.getToken(),'Content-Type':'application/json',...(options.headers||{})}});}catch(e){if(e.name!=='AbortError')log(method,path,'Netwerk');throw e;}
-        log(method,path,res.status);
-        if(res.status!==401 || attempt!==0)break;
-        await opts.refresh();
+        log(method,path,res.status);if(res.status!==401||attempt!==0)break;await opts.refresh();
       }
-      if(res.status===204)return null;
-      if(!res.ok){
-        const info=await res.json().catch(()=>({}));
-        if(res.status===429){
-          const quota=info.error?.reason==='QUOTA_EXCEEDED';
-          const header=res.headers.get('Retry-After');const seconds=header===null?NaN:Number(header);
-          state.blockedUntil=now()+1000*(Number.isFinite(seconds)&&seconds>=0?Math.max(seconds,1):quota?60:5);
-          state.blockReason=quota?'API-quotum bereikt':'Te veel aanvragen';
-          opts.changed?.(state);
-          throw blocked();
-        }
-        throw Error('Spotify '+res.status+(info.error?.message?': '+info.error.message:''));
-      }
-      const content=await res.text();return content?JSON.parse(content):null;
+      if(!res.ok){const info=await res.json().catch(()=>({}));if(res.status===429){cooldown(res,info);throw blocked();}throw Error('Spotify '+res.status+(info.error?.message?': '+info.error.message:''));}
+      if(method!=='GET'){const resource=path.split('?')[0];if(resource.startsWith('/me/player')){for(const k of cache.keys())if(k.startsWith('/v1/me/player'))cache.delete(k);}else if(resource.startsWith('/playlists/')||resource==='/me/playlists'){for(const k of cache.keys())if(k.startsWith('/v1/playlists/')||k.startsWith('/v1/me/playlists'))cache.delete(k);}else clearCache();}if(res.status===204)return null;const content=await res.text();return content?JSON.parse(content):null;
     }
-    return {request,state};
+    async function request(path,options={}){
+      path=apiPath(path);const {fresh=false,...fetchOptions}=options,method=(fetchOptions.method||'GET').toUpperCase(),duration=method==='GET'?ttl(path):0,key=keyFor(path);
+      abort(fetchOptions.signal);if(duration&&!fresh){const cached=cache.get(key);if(cached&&cached.until>now()){state.saved++;changed();return cached.value;}if(cached)cache.delete(key);}
+      const limit=blocked();if(limit)throw limit;
+      const share=duration>0&&!fresh&&!fetchOptions.signal;
+      if(share&&inflight.has(key)){state.joined++;changed();return inflight.get(key);}
+      const task=enqueue(async()=>{
+        abort(fetchOptions.signal);
+        if(duration&&!fresh){const cached=cache.get(key);if(cached&&cached.until>now()){state.saved++;changed();return cached.value;}}
+        const data=await perform(path,fetchOptions,method);
+        if(duration){cache.set(key,{value:data,until:now()+duration});while(cache.size>60)cache.delete(cache.keys().next().value);}return data;
+      });
+      if(share){inflight.set(key,task);task.finally(()=>{if(inflight.get(key)===task)inflight.delete(key);}).catch(()=>{});}return task;
+    }
+    syncPause();return {request,state,clearCache,refreshPause:syncPause};
   }
   function mount({api,connected,apiState,reload,go,onSourceReady}) {
     const $=id=>document.getElementById(id);
@@ -178,7 +177,7 @@
       requireConnection();const id=$('ultimate-target').value;const destination=library.find(p=>p.id===id&&p.owner?.id===userID);if(!destination)throw Error('Vernieuw je playlists en kies een eigen doelplaylist.');
       if(id===source?.id)throw Error('Kies een andere doelplaylist.');
       tell('Bestaande doelplaylist controleren…');
-      const existing=await readItems(api,id);const known=new Set(existing.items.map(t=>t.uri));const add=unique(chosen()).filter(uri=>!known.has(uri));
+      const existing=await readItems(path=>api(path,{fresh:true}),id);const known=new Set(existing.items.map(t=>t.uri));const add=unique(chosen()).filter(uri=>!known.has(uri));
       if(!add.length){tell('Geen nieuwe nummers: alle geselecteerde items staan al in de doelplaylist.');return;}
       if(!confirm(add.length+' nieuwe, unieke items toevoegen aan “'+destination.name+'”? Er wordt niets verwijderd.')){tell('Toevoegen geannuleerd.');return;}
       const n=await send(id,add);tell(n+' unieke items toegevoegd aan '+destination.name+'.');reload?.();
@@ -199,11 +198,11 @@
     $('ultimate-search').onclick=()=>run(async()=>{requireConnection();const q=$('ultimate-query').value.trim();if(!q)throw Error('Vul een playlistzoekterm in.');const result=await api('/search?'+new URLSearchParams({q,type:'playlist',limit:'10'}));const root=$('ultimate-search-results');root.replaceChildren();for(const p of result.playlists?.items||[]){if(!ID.test(p?.id||''))continue;const b=document.createElement('button');b.type='button';b.className='btn secondary';b.textContent=p.name+' · '+(p.owner?.display_name||'Spotify');b.onclick=()=>run(()=>load(p.id));root.append(b);}tell(root.children.length?'Kies een gevonden playlist. Sommige Spotify-playlists zijn niet toegankelijk via de API.':'Geen playlists gevonden.');});
     function diag(){
       const s=apiState(),seconds=Math.max(0,Math.ceil((s.blockedUntil-Date.now())/1000));
-      $('ultimate-api-status').textContent=(connected()?'Spotify gekoppeld':'Niet gekoppeld')+' · '+s.count+' API-aanvragen in deze sessie'+(seconds?' · '+s.blockReason+' ('+seconds+'s)':'');
+      $('ultimate-api-status').textContent=(connected()?'Spotify gekoppeld':'Niet gekoppeld')+' · '+s.count+' API-aanvragen · '+(s.saved||0)+' uit cache · '+(s.joined||0)+' samengevoegd · '+(s.pending||0)+' in wachtrij'+(seconds?' · '+s.blockReason+' ('+seconds+'s)':'');
       const root=$('ultimate-api-log');root.replaceChildren();for(const r of s.log){const line=document.createElement('li');line.textContent=new Date(r.at).toLocaleTimeString('nl-NL')+' · '+r.method+' '+r.category+' · '+r.status;root.append(line);}
     }
     $('ultimate-api-refresh').onclick=diag;
-    $('ultimate-api-test').onclick=async()=>{const b=$('ultimate-api-test');b.disabled=true;try{requireConnection();await api('/me');$('ultimate-api-result').textContent='Account-API bereikbaar.';}catch(e){$('ultimate-api-result').textContent=e.message;}finally{b.disabled=false;diag();}};
+    $('ultimate-api-test').onclick=async()=>{const b=$('ultimate-api-test');b.disabled=true;try{requireConnection();await api('/me',{fresh:true});$('ultimate-api-result').textContent='Account-API bereikbaar.';}catch(e){$('ultimate-api-result').textContent=e.message;}finally{b.disabled=false;diag();}};
     $('ultimate-api-clear').onclick=()=>{apiState().log.length=0;diag();};
     render();diag();
     return {diag,fromSearch(label,tracks){if(busy)return;const valid=tracks.map(t=>toItem({item:t})).filter(Boolean);const data={items:valid,skipped:tracks.length-valid.length};setSource({name:'Zoekresultaten '+label.slice(0,65),id:null,owner:null},data);tell('Zoekresultaten geladen. Kies nummers en maak een nieuwe playlist.');go?.();}};
