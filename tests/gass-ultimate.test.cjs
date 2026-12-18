@@ -21,11 +21,16 @@ await test('Studio actions copy, append and reject modifying other playlists',as
  if(pure==='/playlists/'+id)return{name:'Source',owner:{id:'me'}};if(pure==='/playlists/'+external)return{name:'External',owner:{id:'other'}};
  if(pure==='/playlists/'+dest+'/items')return{items:[{item:track}],next:null};
  if(pure.endsWith('/items'))return{items:[{item:track},{item:t2},{item:track},{item:null}],next:null};throw Error('Unexpected '+path);};
- u.mount({api,connected:()=>true,apiState:()=>({count:0,log:[],blockedUntil:0})});
- await get('ultimate-refresh').onclick();get('ultimate-source').value=id;await get('ultimate-load').onclick();assert.match(get('ultimate-summary').textContent,/3 kopieerbaar.*1 dubbele/);
+ let sourceReady=0;u.mount({api,connected:()=>true,apiState:()=>({count:0,log:[],blockedUntil:0}),onSourceReady:()=>sourceReady++});
+ await get('ultimate-refresh').onclick();get('ultimate-source').value=id;await get('ultimate-load').onclick();assert.match(get('ultimate-summary').textContent,/3 kopieerbaar.*1 dubbele/);assert.equal(sourceReady,1);
  get('ultimate-select-unique').onclick();assert.match(get('ultimate-summary').textContent,/2 geselecteerd/);get('ultimate-target').value=dest;await get('ultimate-append').onclick();assert.deepEqual(writes[0],[`/playlists/${dest}/items`,'POST',{uris:[t2.uri]}]);
  await get('ultimate-copy').onclick();assert.equal(writes[1][2].public,false);assert.deepEqual(writes[2][2].uris,[uri,t2.uri]);
  get('ultimate-url').value='https://open.spotify.com/playlist/'+external;await get('ultimate-import').onclick();assert.equal(get('ultimate-rename').disabled,true);await get('ultimate-rename').onclick();assert.equal(writes.length,3);assert.match(get('ultimate-status').textContent,/Alleen je eigen/);
  delete global.document;delete global.confirm;
+});
+await test('Library and Studio navigation only show the selected task',()=>{
+ const html=require('node:fs').readFileSync(require('node:path').join(__dirname,'../gass-op-die-lollie/index.html'),'utf8');const first=html.indexOf('function setLibraryView(name)');const last=html.indexOf("document.querySelectorAll('[data-library-tab]').forEach(el=>el.onclick",first);assert(first>=0&&last>first);
+ const make=(key,values)=>values.map(value=>({dataset:{[key]:value},hidden:false,attrs:{},setAttribute(name,val){this.attrs[name]=val}}));const library=make('libraryView',['playlists','favorites','studio']),tabs=make('libraryTab',['playlists','favorites','studio']),pages=make('studioPage',['source','selection','save']),steps=make('studioStep',['source','selection','save']);const document={querySelectorAll(sel){return {'[data-library-view]':library,'[data-library-tab]':tabs,'[data-studio-page]':pages,'.studio-steps [data-studio-step]':steps}[sel]||[]}};
+ const {setLibraryView,setStudioStep}=new Function('document',html.slice(first,last)+';return {setLibraryView,setStudioStep}')(document);setLibraryView('favorites');assert.deepEqual(library.map(x=>x.hidden),[true,false,true]);assert.equal(tabs[1].attrs['aria-pressed'],'true');setLibraryView('studio');assert.deepEqual(library.map(x=>x.hidden),[true,true,false]);setStudioStep('selection');assert.deepEqual(pages.map(x=>x.hidden),[true,false,true]);setStudioStep('save');assert.deepEqual(pages.map(x=>x.hidden),[true,true,false]);assert.equal(steps[2].attrs['aria-pressed'],'true');
 });
 console.log(testCount+' tests passed');})().catch(e=>{console.error(e);process.exit(1)});

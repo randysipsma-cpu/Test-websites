@@ -100,7 +100,7 @@
     }
     return {request,state};
   }
-  function mount({api,connected,apiState,reload,go}) {
+  function mount({api,connected,apiState,reload,go,onSourceReady}) {
     const $=id=>document.getElementById(id);
     const tell=message=>{$('ultimate-status').textContent=message;};
     let library=[],userID=null,items=[],selected=new Set(),dupes=new Set(),source=null,skipped=0,display=100,busy=false;
@@ -132,7 +132,7 @@
       userID=me.id;library=[...new Map(loaded.map(p=>[p.id,p])).values()];populate();
       tell(library.length+' afspeellijsten geladen, waarvan '+library.filter(p=>p.owner?.id===userID).length+' van jou.');
     }
-    function setSource(meta,data){items=data.items;skipped=data.skipped;source=meta;dupes=duplicatePositions(items);selected=new Set(items.map((_,i)=>i));display=100;$('ultimate-name').value=(meta.name+' – kopie').slice(0,100);$('ultimate-scan-query').value='';$('ultimate-mode').value='all';render();}
+    function setSource(meta,data){items=data.items;skipped=data.skipped;source=meta;dupes=duplicatePositions(items);selected=new Set(items.map((_,i)=>i));display=100;$('ultimate-name').value=(meta.name+' – kopie').slice(0,100);$('ultimate-scan-query').value='';$('ultimate-mode').value='all';render();onSourceReady?.();}
     function render(){
       const root=$('ultimate-list');root.replaceChildren();
       const q=$('ultimate-scan-query').value.trim().toLocaleLowerCase('nl');const mode=$('ultimate-mode').value;
