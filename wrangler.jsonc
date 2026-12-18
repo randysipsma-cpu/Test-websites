@@ -1,8 +1,14 @@
 {
   "name": "test-websites",
   "compatibility_date": "2026-11-17",
+  "main": "./gass-remote-worker.mjs",
   "assets": {
-    "directory": "./gass-op-die-lollie"
+    "directory": "./gass-op-die-lollie",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/remote", "/api/remote/*"]
   },
-  "previews": {}
+  "migrations": [{"tag":"gass-remote-v1","new_sqlite_classes":["GassRemoteRoom"]}],
+  "previews": {
+    "durable_objects": {"bindings":[{"name":"REMOTE","class_name":"GassRemoteRoom"}]}
+  }
 }
