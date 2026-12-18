@@ -60,25 +60,26 @@
     return {items,skipped};
   }
   function createApi(opts) {
-    const state={count:0,log:[],blockedUntil:0,blockReason:'',saved:0,joined:0,pending:0,labUsed:0,labBudget:20,stopped:false,minGapMs:Math.max(0,opts.minGapMs||0)};
+    const state={count:0,log:[],blockedUntil:0,blockReason:'',saved:0,joined:0,pending:0,labUsed:0,labBudget:20,stopped:false,minGapMs:Math.max(0,opts.minGapMs||0),adaptive:false,penaltyGap:0,metrics:[],sharedPacing:!!(opts.storage&&global.navigator?.locks?.request)};
     const now=opts.now || Date.now, pause=opts.sleep || (ms=>new Promise(r=>setTimeout(r,ms)));
     const fetcher=opts.fetcher || global.fetch.bind(global),cache=new Map(),inflight=new Map();let tail=Promise.resolve(),lastStart=-Infinity;
     function changed(){opts.changed?.(state);}
-    function log(method,path,status){const category=path.split('?')[0].replace(/[A-Za-z0-9]{22}/g,':id');state.log.unshift({method,category,status,at:now()});state.log.splice(20);state.count++;changed();}
+    function log(method,path,status,ms=0){const category=path.split('?')[0].replace(/[A-Za-z0-9]{22}/g,':id');const rec={method,category,status,at:now(),ms:Math.max(0,ms)};state.log.unshift(rec);state.log.splice(20);state.metrics.push(rec);while(state.metrics.length>3000||state.metrics[0]?.at<now()-3600000)state.metrics.shift();state.count++;changed();}
     function syncPause(){try{const p=JSON.parse(opts.storage?.getItem('gass_api_pause_v2')||'null');if(p&&Number.isFinite(p.until)&&p.until>state.blockedUntil){state.blockedUntil=p.until;state.blockReason=p.reason||'Tijdelijk beperkt';}}catch{}}
     function blocked(){if(state.stopped)return Error('Web API gepauzeerd via Experimental Lab. Hervat in het Lab.');syncPause();const seconds=Math.ceil((state.blockedUntil-now())/1000);return seconds>0?Error('Spotify 429: '+state.blockReason+'. Probeer over '+(seconds>=60?Math.ceil(seconds/60)+' minuten':seconds+' seconden')+' opnieuw.'):null;}
-    function cooldown(res,info){const quota=info.error?.reason==='QUOTA_EXCEEDED';const header=res.headers.get('Retry-After');let seconds=header===null?NaN:Number(header);if(!Number.isFinite(seconds)&&header){const date=Date.parse(header);if(Number.isFinite(date))seconds=Math.max(0,(date-now())/1000);}state.blockedUntil=Math.max(state.blockedUntil,now()+1000*(Number.isFinite(seconds)&&seconds>=0?Math.max(seconds,1):quota?3600:30));state.blockReason=quota?'API-quotum bereikt':'Te veel aanvragen';try{opts.storage?.setItem('gass_api_pause_v2',JSON.stringify({until:state.blockedUntil,reason:state.blockReason}));}catch{}changed();}
+    function cooldown(res,info){if(state.adaptive)state.penaltyGap=Math.min(15000,Math.max(1500,state.penaltyGap*2,state.minGapMs*2));const quota=info.error?.reason==='QUOTA_EXCEEDED';const header=res.headers.get('Retry-After');let seconds=header===null?NaN:Number(header);if(!Number.isFinite(seconds)&&header){const date=Date.parse(header);if(Number.isFinite(date))seconds=Math.max(0,(date-now())/1000);}state.blockedUntil=Math.max(state.blockedUntil,now()+1000*(Number.isFinite(seconds)&&seconds>=0?Math.max(seconds,1):quota?3600:30));state.blockReason=quota?'API-quotum bereikt':'Te veel aanvragen';try{opts.storage?.setItem('gass_api_pause_v2',JSON.stringify({until:state.blockedUntil,reason:state.blockReason}));}catch{}changed();}
     function ttl(path){if(!opts.cacheEnabled)return 0;const p=path.split('?')[0];if(p==='/me')return 300000;if(p==='/me/player/queue')return 15000;if(p==='/me/playlists')return 90000;if(p==='/search')return 120000;if(/^\/playlists\/[A-Za-z0-9]{22}(?:\/items)?$/.test(p))return 90000;return 0;}
     function keyFor(path){const u=new URL('https://api.spotify.com/v1'+path);u.searchParams.sort();return u.pathname+u.search;}
     function clearCache(){cache.clear();}
     function abort(signal){if(signal?.aborted)throw new DOMException('Afgebroken','AbortError');}
     function enqueue(job){state.pending++;changed();const task=tail.then(job);tail=task.catch(()=>{});return task.finally(()=>{state.pending--;changed();});}
+    function effectiveGap(){if(!state.adaptive)return state.minGapMs;const recent=state.metrics.slice(-5).filter(r=>typeof r.status==='number');return Math.max(state.minGapMs,state.penaltyGap,Math.min(15000,Math.ceil(recent.length?recent.reduce((a,r)=>a+r.ms,0)/recent.length*2:0)));}
     async function perform(path,options,method,lab=false,report=()=>{}){
       const limit=blocked();if(limit)throw limit;abort(options.signal);if(lab&&state.labUsed>=state.labBudget)throw Error('Lab-aanvraagbudget bereikt. Verhoog het budget bewust of start een nieuwe sessie.');await opts.token();let res;
       for(let attempt=0;attempt<2;attempt++){
-        const wait=Math.max(0,lastStart+state.minGapMs-now());if(wait)await pause(wait);abort(options.signal);const limit=blocked();if(limit)throw limit;if(lab){if(state.labUsed>=state.labBudget)throw Error('Lab-aanvraagbudget bereikt. Verhoog het budget bewust of start een nieuwe sessie.');state.labUsed++;changed();}lastStart=now();
-        try{res=await fetcher('https://api.spotify.com/v1'+path,{...options,headers:{Authorization:'Bearer '+opts.getToken(),'Content-Type':'application/json',...(options.headers||{})}});}catch(e){if(e.name!=='AbortError')log(method,path,'Netwerk');throw e;}
-        report({source:"network",status:res.status,retryAfter:res.headers.get("Retry-After"),ms:now()-lastStart});log(method,path,res.status);if(res.status!==401||attempt!==0)break;await opts.refresh();
+        let sharedStart=-Infinity;if(state.sharedPacing){try{const n=Number(opts.storage.getItem('gass_api_last_start_v3'));if(Number.isFinite(n)&&n<=now())sharedStart=n;}catch{}}const wait=Math.max(0,Math.max(lastStart,sharedStart)+effectiveGap()-now());if(wait)await pause(wait);abort(options.signal);const limit=blocked();if(limit)throw limit;if(lab){if(state.labUsed>=state.labBudget)throw Error('Lab-aanvraagbudget bereikt. Verhoog het budget bewust of start een nieuwe sessie.');state.labUsed++;changed();}lastStart=now();if(state.sharedPacing){try{opts.storage.setItem('gass_api_last_start_v3',String(lastStart))}catch{}}
+        try{res=await fetcher('https://api.spotify.com/v1'+path,{...options,headers:{Authorization:'Bearer '+opts.getToken(),'Content-Type':'application/json',...(options.headers||{})}});}catch(e){if(e.name!=='AbortError')log(method,path,'Netwerk',now()-lastStart);throw e;}
+        report({source:"network",status:res.status,retryAfter:res.headers.get("Retry-After"),ms:now()-lastStart});log(method,path,res.status,now()-lastStart);if(res.status!==401||attempt!==0)break;await opts.refresh();
       }
       if(!res.ok){const info=await res.json().catch(()=>({}));if(res.status===429){cooldown(res,info);throw blocked();}throw Error('Spotify '+res.status+(info.error?.message?': '+info.error.message:''));}
       if(method!=='GET'){const resource=path.split('?')[0];if(resource.startsWith('/me/player')){for(const k of cache.keys())if(k.startsWith('/v1/me/player'))cache.delete(k);}else if(resource.startsWith('/playlists/')||resource==='/me/playlists'){for(const k of cache.keys())if(k.startsWith('/v1/playlists/')||k.startsWith('/v1/me/playlists'))cache.delete(k);}else clearCache();}if(res.status===204)return null;const content=await res.text();return content?JSON.parse(content):null;
@@ -92,12 +93,12 @@
       const task=enqueue(async()=>{
         abort(fetchOptions.signal);
         if(duration&&!fresh){const cached=cache.get(key);if(cached&&cached.until>now()){state.saved++;report({source:"cache",status:null,ms:0});changed();return cached.value;}}
-        const data=await perform(path,fetchOptions,method,lab,report);
+        const work=()=>perform(path,fetchOptions,method,lab,report);const data=await (state.sharedPacing?global.navigator.locks.request('gass-spotify-api-v3',work):work());
         if(duration){cache.set(key,{value:data,until:now()+duration});while(cache.size>60)cache.delete(cache.keys().next().value);}return data;
       });
       if(share){inflight.set(key,task);task.finally(()=>{if(inflight.get(key)===task)inflight.delete(key);}).catch(()=>{});}return task;
     }
-    function setGuard({stopped,minGapMs,labBudget}={}){if(typeof stopped==='boolean')state.stopped=stopped;if(Number.isFinite(minGapMs))state.minGapMs=Math.max(750,Math.min(15000,Math.round(minGapMs)));if(Number.isFinite(labBudget))state.labBudget=Math.max(1,Math.min(100,Math.round(labBudget)));changed();}syncPause();return {request,state,clearCache,refreshPause:syncPause,setGuard};
+    function setGuard({stopped,minGapMs,labBudget,adaptive}={}){if(typeof adaptive==='boolean'){state.adaptive=adaptive;if(!adaptive)state.penaltyGap=0;}if(typeof stopped==='boolean')state.stopped=stopped;if(Number.isFinite(minGapMs))state.minGapMs=Math.max(750,Math.min(15000,Math.round(minGapMs)));if(Number.isFinite(labBudget))state.labBudget=Math.max(1,Math.min(100,Math.round(labBudget)));changed();}syncPause();return {request,state,clearCache,refreshPause:syncPause,setGuard,effectiveGap};
   }
   function mount({api,connected,apiState,reload,go,onSourceReady}) {
     const $=id=>document.getElementById(id);
