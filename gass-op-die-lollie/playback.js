@@ -4,7 +4,7 @@ const abort=signal=>{if(signal?.aborted)throw new DOMException('Afgebroken','Abo
 const is404=e=>/^Spotify 404(?:\b|:)/.test(e?.message||'');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function create({api,player,device,connected,initialize=()=>{},stopOther=()=>{},state=()=>({}),wait=sleep,onStatus=()=>{}}){
- let running=false;
+ let running=false,pendingStart=null,pauseBusy=false;
  function guard(signal){abort(signal);const s=state();if(s.stopped||s.blockedUntil>Date.now())throw Error('Spotify API gepauzeerd. Wacht tot de limiet voorbij is of hervat de API in het Lab.');}
  async function localReady(signal){
   if(!connected())throw Error('Meld je eerst aan bij Spotify.');
@@ -20,7 +20,7 @@ function create({api,player,device,connected,initialize=()=>{},stopOther=()=>{},
   if(!target)throw Error('Spotify-webspeler heeft nog geen apparaat-ID. Wacht op “Speler klaar” bij Instellingen en tik opnieuw op het nummer.');
   return {p,target};
  }
- async function start({body=null,target='',signal}={}){
+ async function runStart({body=null,target='',signal}={}){
   if(running)throw Error('Er wordt al een nummer gestart. Wacht een moment.');
   if(!connected())throw Error('Meld je eerst aan bij Spotify.');
   running=true;
@@ -59,8 +59,32 @@ function create({api,player,device,connected,initialize=()=>{},stopOther=()=>{},
    return {target,recovered,verified:false,external:false};
   }finally{running=false;}
  }
+ function start(options={}){
+  if(pauseBusy||pendingStart)return Promise.reject(Error('Er wordt al een nummer gestart of gepauzeerd. Wacht een moment.'));
+  const controller=new AbortController(),external=options.signal;
+  const forward=()=>controller.abort();if(external?.aborted)forward();else external?.addEventListener('abort',forward,{once:true});
+  const task=runStart({...options,signal:controller.signal});
+  pendingStart={controller,task};
+  return task.finally(()=>{external?.removeEventListener('abort',forward);if(pendingStart?.task===task)pendingStart=null;});
+ }
+ async function pause(){
+  if(!connected())throw Error('Meld je eerst aan bij Spotify.');
+  if(pauseBusy)return {pending:true};
+  pauseBusy=true;
+  try{
+   // Cancel an unfinished start before pausing, so a late retry cannot resume music.
+   const pending=pendingStart;
+   if(pending){pending.controller.abort();try{await pending.task;}catch{}}
+   const p=player();let local=null;
+   if(p){try{local=await p.getCurrentState();}catch{}}
+   if(local){if(local.paused)return {local:true,alreadyPaused:true};await p.pause();return {local:true};}
+   // No SDK state: one explicit command to the active Spotify Connect device.
+   // The normal scheduler applies the existing 429 cooldown and emergency stop.
+   guard();await api('/me/player/pause',{method:'PUT'});return {local:false};
+  }finally{pauseBusy=false;}
+ }
  function message(result){return result.verified?'Speelt af op dit apparaat.':result.external?'Spotify-opdracht geaccepteerd op het gekozen Connect-apparaat.':'Spotify heeft de opdracht geaccepteerd, maar de webspeler bevestigt nog geen audio. Tik op Afspelen in de speler als je niets hoort.';}
- return {start,message};
+ return {start,pause,message};
 }
 g.GassPlayback={create,is404};
 })(typeof window==='undefined'?globalThis:window);
