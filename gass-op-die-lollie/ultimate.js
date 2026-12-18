@@ -73,26 +73,26 @@
     function clearCache(){cache.clear();}
     function abort(signal){if(signal?.aborted)throw new DOMException('Afgebroken','AbortError');}
     function enqueue(job){state.pending++;changed();const task=tail.then(job);tail=task.catch(()=>{});return task.finally(()=>{state.pending--;changed();});}
-    async function perform(path,options,method,lab=false){
+    async function perform(path,options,method,lab=false,report=()=>{}){
       const limit=blocked();if(limit)throw limit;abort(options.signal);if(lab&&state.labUsed>=state.labBudget)throw Error('Lab-aanvraagbudget bereikt. Verhoog het budget bewust of start een nieuwe sessie.');await opts.token();let res;
       for(let attempt=0;attempt<2;attempt++){
         const wait=Math.max(0,lastStart+state.minGapMs-now());if(wait)await pause(wait);abort(options.signal);const limit=blocked();if(limit)throw limit;if(lab){if(state.labUsed>=state.labBudget)throw Error('Lab-aanvraagbudget bereikt. Verhoog het budget bewust of start een nieuwe sessie.');state.labUsed++;changed();}lastStart=now();
         try{res=await fetcher('https://api.spotify.com/v1'+path,{...options,headers:{Authorization:'Bearer '+opts.getToken(),'Content-Type':'application/json',...(options.headers||{})}});}catch(e){if(e.name!=='AbortError')log(method,path,'Netwerk');throw e;}
-        log(method,path,res.status);if(res.status!==401||attempt!==0)break;await opts.refresh();
+        report({source:"network",status:res.status,retryAfter:res.headers.get("Retry-After"),ms:now()-lastStart});log(method,path,res.status);if(res.status!==401||attempt!==0)break;await opts.refresh();
       }
       if(!res.ok){const info=await res.json().catch(()=>({}));if(res.status===429){cooldown(res,info);throw blocked();}throw Error('Spotify '+res.status+(info.error?.message?': '+info.error.message:''));}
       if(method!=='GET'){const resource=path.split('?')[0];if(resource.startsWith('/me/player')){for(const k of cache.keys())if(k.startsWith('/v1/me/player'))cache.delete(k);}else if(resource.startsWith('/playlists/')||resource==='/me/playlists'){for(const k of cache.keys())if(k.startsWith('/v1/playlists/')||k.startsWith('/v1/me/playlists'))cache.delete(k);}else clearCache();}if(res.status===204)return null;const content=await res.text();return content?JSON.parse(content):null;
     }
     async function request(path,options={}){
-      path=apiPath(path);const {fresh=false,lab=false,...fetchOptions}=options,method=(fetchOptions.method||'GET').toUpperCase(),duration=method==='GET'?ttl(path):0,key=keyFor(path);
-      abort(fetchOptions.signal);if(duration&&!fresh){const cached=cache.get(key);if(cached&&cached.until>now()){state.saved++;changed();return cached.value;}if(cached)cache.delete(key);}
+      path=apiPath(path);const {fresh=false,lab=false,onResponse,...fetchOptions}=options,method=(fetchOptions.method||'GET').toUpperCase(),duration=method==='GET'?ttl(path):0,key=keyFor(path);
+      const report=meta=>{try{onResponse?.(meta)}catch{}};abort(fetchOptions.signal);if(duration&&!fresh){const cached=cache.get(key);if(cached&&cached.until>now()){state.saved++;report({source:"cache",status:null,ms:0});changed();return cached.value;}if(cached)cache.delete(key);}
       const limit=blocked();if(limit)throw limit;
-      const share=duration>0&&!fresh&&!fetchOptions.signal;
+      const share=duration>0&&!fresh&&!fetchOptions.signal&&!onResponse;
       if(share&&inflight.has(key)){state.joined++;changed();return inflight.get(key);}
       const task=enqueue(async()=>{
         abort(fetchOptions.signal);
-        if(duration&&!fresh){const cached=cache.get(key);if(cached&&cached.until>now()){state.saved++;changed();return cached.value;}}
-        const data=await perform(path,fetchOptions,method,lab);
+        if(duration&&!fresh){const cached=cache.get(key);if(cached&&cached.until>now()){state.saved++;report({source:"cache",status:null,ms:0});changed();return cached.value;}}
+        const data=await perform(path,fetchOptions,method,lab,report);
         if(duration){cache.set(key,{value:data,until:now()+duration});while(cache.size>60)cache.delete(cache.keys().next().value);}return data;
       });
       if(share){inflight.set(key,task);task.finally(()=>{if(inflight.get(key)===task)inflight.delete(key);}).catch(()=>{});}return task;
