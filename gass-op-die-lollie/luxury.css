@@ -156,3 +156,19 @@ a,.text-action{color:var(--gold)}
  .player-panel .row,#other-player .row{gap:8px}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;transition:none!important;animation:none!important}}
+/* Wide displays keep transport controls in view; the album stays the focus on phones. */
+.mini-cover:not([src]),.mini-cover[src=""]{content:url("./icon-192.png");object-fit:cover}
+@media(min-width:740px){
+ .player-panel .now-track,#other-player .now-track{grid-template-columns:minmax(0,200px) minmax(0,1fr);justify-items:start;align-items:center;text-align:left;gap:18px;margin-bottom:20px}
+ .player-panel .now-track .cover,#other-player .now-track .cover{width:100%!important;max-width:200px!important;margin:0!important}
+ .player-panel .now-track-info,#other-player .now-track-info{text-align:left}
+ .player-panel .now-track-info .song,#other-player .now-track-info .song{text-align:left;font-size:clamp(23px,3vw,30px)}
+ .player-panel .now-track-info p,#other-player .now-track-info p{text-align:left}
+ .view[data-view=player]:not([hidden]){grid-template-rows:auto auto auto auto;align-content:start}
+ .player-panel{grid-row:3/5}
+}
+@media(min-width:740px) and (max-width:950px){
+ .player-panel .now-track,#other-player .now-track{grid-template-columns:minmax(0,140px) minmax(0,1fr);gap:12px}
+ .player-panel .now-track .cover,#other-player .now-track .cover{max-width:140px!important}
+ .player-panel .now-track-info .song,#other-player .now-track-info .song{font-size:23px}
+}
